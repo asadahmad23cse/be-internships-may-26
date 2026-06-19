@@ -1,7 +1,8 @@
-# Scale Plan (fill this)
-- Data model/indexes:
-- Idempotency across instances:
-- Rate limiting across instances:
-- Observability (logs/metrics/alerts):
-- Failure modes (DB down / partial outages / retries):
-- 10k RPS design sketch (infra & cost ballpark):
+# Scale Plan
+
+- Data model/indexes: Store signals in a durable relational database such as Postgres. Keep `signals(id, user_id, type, payload, idempotency_key, created_at)` with a unique index on `idempotency_key` when present and a covering index on `(user_id, created_at DESC)` for list reads. Partition by time or hash of `user_id` once the table is large enough that retention and vacuum become operational bottlenecks.
+- Idempotency across instances: Treat the database as the source of truth. Insert with `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING/UPDATE RETURNING *` or an equivalent transaction so duplicate requests across processes, hosts, and restarts resolve to the same stored row. Store idempotency records long enough for the API retry window, and reject or return the original result for key reuse according to the API contract.
+- Rate limiting across instances: Use Redis Cluster or another low-latency shared store with an atomic Lua script or server-side transaction per `userId` bucket. The script increments the bucket, sets expiry on first use, and returns remaining quota/reset time in one operation. Keep the local in-process limiter only for single-instance development or as a best-effort prefilter.
+- Observability (logs/metrics/alerts): Emit structured logs with request id, user id, status, latency, retry count, and idempotency outcome. Track p50/p95/p99 latency, request rate, 4xx/5xx counts, rate-limit decisions, DB retries, unique-conflict hits, queue depth, Redis latency, DB pool saturation, and error budgets. Alert on sustained 5xx, rising retry counts, Redis/DB latency, pool exhaustion, and dropped writes.
+- Failure modes (DB down / partial outages / retries): Retry only transient database errors with capped exponential backoff and jitter. Keep idempotent writes safe by relying on the unique constraint/upsert, not check-then-insert. If the primary DB is unavailable, return 503 quickly after the retry budget; optionally buffer non-critical analytics-style signals into a durable queue when the product can tolerate asynchronous persistence. Use circuit breakers to prevent request threads from piling up during outages.
+- 10k RPS design sketch (infra & cost ballpark): Put a load balancer in front of stateless Node/Fastify instances running across multiple availability zones. Use Redis Cluster for rate limits and Postgres with PgBouncer/RDS Proxy, read replicas for list traffic, WAL archiving, PITR, and tuned connection pools. For write-heavy growth, move ingestion to Kafka/SQS plus consumers while the synchronous API returns the idempotent accepted record. A starting point is 8-16 app instances, 3 Redis shards with replicas, and a managed Postgres primary plus read replica; exact cost depends on cloud and retention, but expect low thousands of USD/month before queueing and multi-region duplication.

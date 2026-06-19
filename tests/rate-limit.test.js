@@ -1,36 +1,66 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { setTimeout as wait } from 'node:timers/promises';
-import http from 'node:http';
+import { getJson, postJson, startServer } from './helpers.js';
 
-test('rate limit: allow 5 per minute, 6th is 429', async () => {
-  const proc = spawn('node', ['src/server.js'], { env: { ...process.env, API_KEY: 'k', PORT: '9092', RATE_LIMIT_PER_MIN: '5' } });
-  await wait(300);
-
-  const base = 'http://localhost:9092';
+test('rate limit: allow 5 per minute, 6th is 429', async (t) => {
+  const { base } = await startServer(t, { RATE_LIMIT_PER_MIN: '5' });
   const statuses = [];
-  for (let i=0;i<6;i++){
-    const code = await postStatus(`${base}/v1/signals`, {
+
+  for (let i = 0; i < 6; i += 1) {
+    const res = await postJson(`${base}/v1/signals`, {
       headers: { 'x-api-key': 'k' },
       body: { userId: 'u1', type: 'note', payload: String(i) }
     });
-    statuses.push(code);
+    statuses.push(res.statusCode);
   }
-  const counts = statuses.reduce((acc,c)=> (acc[c]=(acc[c]||0)+1, acc), {});
-  assert.ok(counts[200] >= 5);
-  assert.ok(counts[429] >= 1);
-  proc.kill();
+
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200, 429]);
 });
 
-async function postStatus(url, { headers, body }){
-  return new Promise((resolve, reject) => {
-    const data = JSON.stringify(body);
-    const req = http.request(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers } }, (res) => {
-      res.resume();
-      res.on('end', () => resolve(res.statusCode));
-    });
-    req.on('error', reject);
-    req.write(data); req.end();
+test('rate limit is safe under concurrent bursts for one user', async (t) => {
+  const { base } = await startServer(t, { RATE_LIMIT_PER_MIN: '5' });
+
+  const results = await Promise.all(
+    Array.from({ length: 10 }, (_, i) =>
+      postJson(`${base}/v1/signals`, {
+        headers: { 'x-api-key': 'k' },
+        body: { userId: 'burst-user', type: 'note', payload: String(i) }
+      })
+    )
+  );
+
+  const counts = results.reduce((acc, res) => {
+    acc[res.statusCode] = (acc[res.statusCode] || 0) + 1;
+    return acc;
+  }, {});
+
+  assert.equal(counts[200], 5);
+  assert.equal(counts[429], 5);
+
+  const listed = await getJson(`${base}/v1/signals?userId=burst-user&limit=20`, {
+    headers: { 'x-api-key': 'k' }
   });
-}
+  assert.equal(listed.statusCode, 200);
+  assert.equal(listed.body.items.length, 5);
+});
+
+test('rate limit is scoped per userId', async (t) => {
+  const { base } = await startServer(t, { RATE_LIMIT_PER_MIN: '1' });
+
+  const first = await postJson(`${base}/v1/signals`, {
+    headers: { 'x-api-key': 'k' },
+    body: { userId: 'u1', type: 'note', payload: 'a' }
+  });
+  const second = await postJson(`${base}/v1/signals`, {
+    headers: { 'x-api-key': 'k' },
+    body: { userId: 'u2', type: 'note', payload: 'b' }
+  });
+  const limited = await postJson(`${base}/v1/signals`, {
+    headers: { 'x-api-key': 'k' },
+    body: { userId: 'u1', type: 'note', payload: 'c' }
+  });
+
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200);
+  assert.equal(limited.statusCode, 429);
+});
