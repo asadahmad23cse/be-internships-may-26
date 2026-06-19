@@ -1,14 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { setTimeout as wait } from 'node:timers/promises';
-import http from 'node:http';
+import { getJson, postJson, startServer } from './helpers.js';
 
-test('idempotency returns same resource for same key', async () => {
-  const proc = spawn('node', ['src/server.js'], { env: { ...process.env, API_KEY: 'k', PORT: '9091' } });
-  await wait(300);
-
-  const base = 'http://localhost:9091';
+test('idempotency returns same resource for same key', async (t) => {
+  const { base } = await startServer(t);
   const idem = 'same-key';
 
   const a = await postJson(`${base}/v1/signals`, {
@@ -20,19 +15,71 @@ test('idempotency returns same resource for same key', async () => {
     body: { userId: 'u1', type: 'note', payload: 'x' }
   });
 
-  assert.equal(a.id, b.id);
-  assert.equal(a.idempotencyKey, b.idempotencyKey);
-  proc.kill();
+  assert.equal(a.statusCode, 200);
+  assert.equal(b.statusCode, 200);
+  assert.equal(a.body.id, b.body.id);
+  assert.equal(a.body.idempotencyKey, b.body.idempotencyKey);
+
+  const listed = await getJson(`${base}/v1/signals?userId=u1&limit=20`, {
+    headers: { 'x-api-key': 'k' }
+  });
+  assert.equal(listed.body.items.length, 1);
 });
 
-async function postJson(url, { headers, body }){
-  return new Promise((resolve, reject) => {
-    const data = JSON.stringify(body);
-    const req = http.request(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers } }, (res) => {
-      let chunks=''; res.on('data', d => chunks+=d);
-      res.on('end', () => resolve(JSON.parse(chunks||'{}')));
-    });
-    req.on('error', reject);
-    req.write(data); req.end();
+test('idempotency is safe for concurrent duplicate requests', async (t) => {
+  const { base } = await startServer(t, { RATE_LIMIT_PER_MIN: '100' });
+  const idem = 'concurrent-key';
+
+  const results = await Promise.all(
+    Array.from({ length: 25 }, () =>
+      postJson(`${base}/v1/signals`, {
+        headers: { 'x-api-key': 'k', 'Idempotency-Key': idem },
+        body: { userId: 'u1', type: 'note', payload: 'x' }
+      })
+    )
+  );
+
+  assert.ok(results.every((res) => res.statusCode === 200));
+  assert.equal(new Set(results.map((res) => res.body.id)).size, 1);
+  assert.equal(new Set(results.map((res) => res.body.idempotencyKey)).size, 1);
+
+  const listed = await getJson(`${base}/v1/signals?userId=u1&limit=100`, {
+    headers: { 'x-api-key': 'k' }
   });
-}
+  assert.equal(listed.statusCode, 200);
+  assert.equal(listed.body.items.length, 1);
+});
+
+test('transient DB failures are retried with backoff', async (t) => {
+  const { base } = await startServer(t, {
+    DB_FAIL_SEQUENCE: '1,1,0',
+    DB_RETRY_BASE_MS: '1',
+    DB_RETRY_MAX_MS: '5'
+  });
+
+  const res = await postJson(`${base}/v1/signals`, {
+    headers: { 'x-api-key': 'k' },
+    body: { userId: 'retry-user', type: 'note', payload: 'event' }
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.userId, 'retry-user');
+  assert.equal(res.body.payload, 'event');
+});
+
+test('persistent DB failures return 503 after retry attempts', async (t) => {
+  const { base } = await startServer(t, {
+    DB_FAIL_RATE: '1',
+    DB_RETRY_ATTEMPTS: '2',
+    DB_RETRY_BASE_MS: '1',
+    DB_RETRY_MAX_MS: '5'
+  });
+
+  const res = await postJson(`${base}/v1/signals`, {
+    headers: { 'x-api-key': 'k' },
+    body: { userId: 'retry-user', type: 'note', payload: 'event' }
+  });
+
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.error, 'db_unavailable');
+});
